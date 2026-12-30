@@ -1,0 +1,22 @@
+[package]
+name = "dreamcomp-client"
+version = "0.0.1"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+dreamcomp-attest-core = { path = "../../core/dreamcomp-attest-core" }
+dreamcomp-crypto-transport = { path = "../../core/dreamcomp-crypto-transport" }
+dreamcomp-tee-gcp = { path = "../../tee/dreamcomp-tee-gcp" }
+dreamcomp-tee-zk = { path = "../../tee/dreamcomp-tee-zk" }
+ed25519-dalek.workspace = true
+hex.workspace = true
+rand = { workspace = true, features = ["std", "std_rng", "thread_rng"] }
+serde = { workspace = true, features = ["derive", "alloc"] }
+serde_json.workspace = true
+sha3.workspace = true
+slh-dsa.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "dreamcompiler-minibc"
+version = "0.1.0"
+edition = "2024"
+publish.workspace = true
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+log.workspace = true
+num_enum.workspace = true
+portal-pc-asm-common.workspace = true
+rkyv = {workspace = true, optional = true}
+
+[features]
+alloc=[]
+std=["alloc"]
+interp=["std"]
+rkyv-impl = ["dep:rkyv", "portal-pc-asm-common/rkyv-impl"]

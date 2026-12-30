@@ -1,0 +1,22 @@
+[package]
+name = "dreamcompiler-minibc-c-interp"
+version = "0.1.0"
+edition = "2024"
+publish.workspace = true
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+log.workspace = true
+dreamcompiler-log = { path = "../dreamcompiler-log" }
+dreamcompiler-minibc = { path = "../dreamcompiler-minibc" }
+num_enum.workspace = true
+rkyv = { workspace = true, optional = true }
+
+[dev-dependencies]
+portal-pc-asm-common.workspace = true
+
+[features]
+rkyv-impl = ["dep:rkyv", "dreamcompiler-minibc/rkyv-impl"]
+
+[[test]]
+name = "c_compile"

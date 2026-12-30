@@ -1,0 +1,18 @@
+[package]
+name = "dreamcomp-tee-gcp"
+version = "0.0.1"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+base64.workspace = true
+dreamcomp-attest-core = { path = "../../core/dreamcomp-attest-core" }
+dreamcomp-crypto-transport = { path = "../../core/dreamcomp-crypto-transport" }
+ed25519-dalek.workspace = true
+hex.workspace = true
+serde = { workspace = true, features = ["derive", "alloc"] }
+serde_json.workspace = true
+sha2.workspace = true
+sha3.workspace = true
+thiserror.workspace = true

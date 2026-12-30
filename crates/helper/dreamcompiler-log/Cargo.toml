@@ -1,0 +1,12 @@
+[package]
+name = "dreamcompiler-log"
+version = "0.1.0"
+edition = "2024"
+publish.workspace = true
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+log = { version = "^0.4", optional = true, features = ["std"] }
+
+[features]
+log-subscriber = ["dep:log"]

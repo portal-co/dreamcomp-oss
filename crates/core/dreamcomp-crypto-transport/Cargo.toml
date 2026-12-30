@@ -1,0 +1,23 @@
+[package]
+name = "dreamcomp-crypto-transport"
+version = "0.0.1"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+base64 = { version = "0.22", default-features = false, features = ["alloc", "std"] }
+chacha20poly1305 = { workspace = true, features = ["alloc"] }
+dreamcomp-attest-core = { path = "../dreamcomp-attest-core" }
+ed25519-dalek.workspace = true
+hex.workspace = true
+hkdf = "0.13"
+rand = { workspace = true, features = ["std", "std_rng", "thread_rng"] }
+serde = { workspace = true, features = ["derive", "alloc", "std"] }
+serde_json.workspace = true
+sha2 = "0.11"
+sha3 = "0.12"
+thiserror.workspace = true
+x-wing = { version = "0.1.0", features = ["zeroize"] }
+x25519-dalek = { version = "3.0.0", features = ["static_secrets", "zeroize"] }
+zeroize.workspace = true
