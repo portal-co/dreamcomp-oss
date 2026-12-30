@@ -38,3 +38,8 @@ thiserror = "1"
 x-wing = { version = "0.1.0-rc.0", default-features = false }
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 zeroize = { version = "1.8", features = ["derive"] }
+
+[patch."https://github.com/portal-co/dreamcomp-oss.git"]
+dreamcompiler-minibc = { path = "crates/helper/dreamcompiler-minibc" }
+dreamcompiler-minibc-c-interp = { path = "crates/helper/dreamcompiler-minibc-c-interp" }
+dreamcompiler-log = { path = "crates/helper/dreamcompiler-log" }

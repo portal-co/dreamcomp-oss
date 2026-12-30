@@ -1,4 +1,4 @@
-# DreamComp OSS
+# DreamComp OSS (`portal-co/dreamcomp-oss`)
 
 Open-source client, attestation/encryption primitives, and MiniBC runtime crates for DreamComp and [`jsaw`](https://github.com/portal-co/jsaw).
 
@@ -15,6 +15,13 @@ Open-source client, attestation/encryption primitives, and MiniBC runtime crates
 | `dreamcompiler-minibc` | `crates/helper/dreamcompiler-minibc` | MiniBC bytecode encoding/decoding, container format, and Rust interpreter (`interp` feature) |
 | `dreamcompiler-minibc-c-interp` | `crates/helper/dreamcompiler-minibc-c-interp` | MiniBC C interpreter (`minii.h`) generator |
 | `dreamcompiler-log` | `crates/helper/dreamcompiler-log` | Lightweight logging helper used by MiniBC C interp |
+
+## Consuming from `jsaw`
+
+```toml
+dreamcompiler-minibc = { git = "https://github.com/portal-co/dreamcomp-oss.git", features = ["interp"] }
+dreamcompiler-minibc-c-interp = { git = "https://github.com/portal-co/dreamcomp-oss.git" }
+```
 
 ## Verification
 
