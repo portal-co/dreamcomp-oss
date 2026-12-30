@@ -868,12 +868,12 @@ fn compile_and_run(call_conv: CallConv) -> Result<(), String> {
     let cc = host_cc();
     let compile = Command::new(&cc)
         .args(["-std=c99", "-Wall", "-Wextra", "-Wno-unused-parameter"])
-        .arg("-lm") // fabs / isinf on Linux
         .arg("-I")
         .arg(&workdir)
         .arg(&driver_path)
         .arg("-o")
         .arg(&binary_path)
+        .arg("-lm") // fabs / isinf / fmod / trunc on Linux (must follow source/object on GNU ld)
         .output()
         .map_err(|e| format!("launch {cc}: {e}"))?;
 
