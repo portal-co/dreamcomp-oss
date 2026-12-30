@@ -1489,6 +1489,14 @@ name = "portal-jit-host-names"
 version = "0.1.0"
 
 [[patch.unused]]
+name = "dreamcompiler-ffi-sig"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "portal-solutions-swibb"
+version = "0.6.0-alpha.1"
+
+[[patch.unused]]
 name = "lazy-repo"
 version = "0.1.0"
 
@@ -1498,14 +1506,6 @@ version = "0.1.0"
 
 [[patch.unused]]
 name = "lazy-repo-std"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "portal-solutions-swibb"
-version = "0.6.0-alpha.1"
-
-[[patch.unused]]
-name = "dreamcompiler-ffi-sig"
 version = "0.1.0"
 
 [[patch.unused]]
