@@ -1056,3 +1056,130 @@ mod tests {
         ));
     }
 }
+
+// ============================================================================
+// Post-Quantum Ecash & EVM Permit Payment Schema (Wire Contracts)
+// ============================================================================
+
+/// Pricing schedule advertised by a Mint / TEE compiler enclave.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PricingSchedule {
+    /// Unit asset label (e.g. `"usdc_micro"` where 1 unit = 10^-6 USDC).
+    pub unit_asset: String,
+    pub unit_decimals: u8,
+    /// Fixed base cost per compile job.
+    pub base_units: u64,
+    /// Incremental cost per 1 KiB (rounded up) of module + wasm source bytes.
+    pub per_kib_units: u64,
+    /// Incremental cost per module or `.wasm` member.
+    pub per_module_units: u64,
+    /// Target-specific multiplier in basis points (10_000 = 1.0x).
+    #[serde(default)]
+    pub target_bps: BTreeMap<String, u64>,
+}
+
+impl Default for PricingSchedule {
+    fn default() -> Self {
+        Self {
+            unit_asset: "usdc_micro".into(),
+            unit_decimals: 6,
+            base_units: 1_000,       // $0.001 base
+            per_kib_units: 100,      // $0.0001 / KiB
+            per_module_units: 250,   // $0.00025 / module
+            target_bps: BTreeMap::from([
+                ("wasm_nano_mvp".into(), 10_000),
+                ("wasm_gc".into(), 10_000),
+                ("wasm_coregc".into(), 10_500),
+                ("c_nano".into(), 12_500),
+                ("c_coregc".into(), 13_000),
+                ("rust_nano".into(), 12_500),
+                ("rust_coregc".into(), 13_000),
+                ("minibc_nano".into(), 11_000),
+                ("minibc_coregc".into(), 11_500),
+            ]),
+        }
+    }
+}
+
+impl PricingSchedule {
+    pub fn quote(&self, req: &AttestedCompileRequest) -> u64 {
+        let total_bytes: usize = req.modules.values().map(|s| s.len()).sum::<usize>()
+            + req.wasm_members.values().map(|b| b.len()).sum::<usize>();
+        let kib = (total_bytes as u64).div_ceil(1024);
+        let mod_count = (req.modules.len() + req.wasm_members.len()) as u64;
+        let raw = self
+            .base_units
+            .saturating_add(kib.saturating_mul(self.per_kib_units))
+            .saturating_add(mod_count.saturating_mul(self.per_module_units));
+        let bps = self
+            .target_bps
+            .get(req.target.as_str())
+            .copied()
+            .unwrap_or(10_000);
+        raw.saturating_mul(bps).div_ceil(10_000).max(1)
+    }
+}
+
+/// Supported EVM chain + settlement address advertised by the Mint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MintSettlementEndpoint {
+    pub chain_id: u64,
+    pub caip2: String,
+    pub token_address: String,
+    pub recipient_address: String,
+    /// Number of ecash units minted per 1 smallest token unit (e.g. `1` for USDC 10^-6).
+    pub units_per_token_base_unit: u64,
+    pub min_token_units: u64,
+    pub max_token_units: u64,
+}
+
+/// Mint parameters & PQ ecash public keysets advertised before permit redemption.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MintParamsResponse {
+    pub keysets: Vec<dreamcomp_ecash::EcashKeysetInfo>,
+    pub settlement_endpoints: Vec<MintSettlementEndpoint>,
+    pub pricing: PricingSchedule,
+    pub min_confirmations: BTreeMap<u64, u64>,
+}
+
+/// Encrypted request sent by an agent to redeem an Ethereum/Base permit for PQ ecash.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RedeemPermitRequest {
+    pub permit: dreamcomp_evm_permits::EvmPermitPayload,
+    pub mint_request: dreamcomp_ecash::EcashMintRequest,
+    #[serde(default)]
+    pub now_unix_secs: Option<u64>,
+}
+
+/// Encrypted response returned by the Mint containing settlement receipt + blinded ecash response.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RedeemPermitResponse {
+    pub settlement: dreamcomp_evm_permits::SettlementReceipt,
+    pub mint_response: dreamcomp_ecash::EcashMintResponse,
+}
+
+/// Envelope for a paid encrypted compile request (`AttestedCompileRequest` + optional PQ ecash spend).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PaidCompileRequest {
+    pub compile: AttestedCompileRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment: Option<dreamcomp_ecash::EcashSpendAttachment>,
+}
+
+/// Envelope for a paid encrypted compile response (`AttestedCompileResult` + optional unlinkable refund).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PaidCompileResult {
+    pub result: AttestedCompileResult,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_receipt: Option<dreamcomp_ecash::EcashSpendReceipt>,
+}
+
+/// Canonical SHA3-256 digest of an [`AttestedCompileRequest`] used to bind `VOLE-ACT`/`PoMFRIT`
+/// spend proofs to the exact compilation payload and prevent spend-proof substitution.
+pub fn compute_compile_request_digest(req: &AttestedCompileRequest) -> [u8; 32] {
+    let bytes = serde_json::to_vec(req).unwrap_or_default();
+    let mut h = Sha3_256::new();
+    h.update(b"dreamcomp-compile-req-v1\0");
+    h.update(&bytes);
+    h.finalize().into()
+}

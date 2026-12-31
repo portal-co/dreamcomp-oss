@@ -1,20 +1,34 @@
-//! Open-sourcable client library for DreamComp attested TEE compilation.
+//! Open-sourcable client library for DreamComp attested TEE compilation & PQ ecash payments.
 //!
 //! Contains zero proprietary secrets, zero hidden network calls, and supports
 //! swappable [`AttestationVerifier`] implementations across Tier 1 (GCP
-//! Confidential Space) and Tier 2 (cryptographic / ZK proof verification).
+//! Confidential Space) and Tier 2 (cryptographic / ZK proof verification),
+//! plus Ethereum/Base permit redemption and post-quantum `VOLE-ACT` / `PoMFRIT`
+//! unlinkable ecash spending.
 
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
+use std::path::Path;
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dreamcomp_attest_core::{
     AccessControlPolicy, AttestError, AttestationEnvelope, AttestationVerifier,
     AttestedCompileRequest, AttestedCompileResult, AttestedSessionKeyBundle, CapabilitySpec,
-    CompileTarget, ModuleClaims, ModuleSignature, TrustTier, VerificationPolicy,
-    hash_module_bytes,
+    CompileTarget, MintParamsResponse, ModuleClaims, ModuleSignature, PaidCompileRequest,
+    PaidCompileResult, RedeemPermitRequest, RedeemPermitResponse, TrustTier, VerificationPolicy,
+    compute_compile_request_digest, hash_module_bytes,
 };
 use dreamcomp_crypto_transport::{
     ClientResponseKeypair, SealedPayload, TransportError, seal_to_enclave,
+};
+use dreamcomp_ecash::{
+    EcashError, EcashKeysetInfo, EcashSchemeId, EcashSpendAttachment, PendingPomfritCoin,
+    PomfritClient, VoleActClient, act, compute_spend_challenge_digest,
+};
+use dreamcomp_evm_permits::{
+    EvmPermitPayload, PayerSignatureKind, PermitError, derive_erc3009_mint_nonce, format_address,
+    format_bytes32, parse_address,
 };
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
@@ -29,6 +43,12 @@ pub enum ClientError {
     #[error("transport encryption failed: {0}")]
     Transport(#[from] TransportError),
 
+    #[error("ecash error: {0}")]
+    Ecash(#[from] EcashError),
+
+    #[error("permit error: {0}")]
+    Permit(#[from] PermitError),
+
     #[error("enclave RPC error: {0}")]
     Rpc(String),
 
@@ -37,6 +57,9 @@ pub enum ClientError {
 
     #[error("no verifier registered for trust tier {0:?}")]
     UnsupportedTrustTier(TrustTier),
+
+    #[error("wallet error: {0}")]
+    Wallet(String),
 
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
@@ -50,7 +73,10 @@ pub enum ClientError {
 #[serde(tag = "op", rename_all = "snake_case")]
 enum WireRpcRequest {
     GetAttestation,
+    GetMintParams,
+    RedeemPermitSealed { sealed: SealedPayload },
     CompileSealed { sealed: SealedPayload },
+    CompilePaidSealed { sealed: SealedPayload },
 }
 
 /// Wire RPC response.
@@ -58,7 +84,10 @@ enum WireRpcRequest {
 #[serde(tag = "op", rename_all = "snake_case")]
 enum WireRpcResponse {
     Attestation { bundle: AttestedSessionKeyBundle },
+    MintParams { params: MintParamsResponse },
+    RedeemPermitResult { sealed: SealedPayload },
     CompileResult { sealed: SealedPayload },
+    PaidCompileResult { sealed: SealedPayload },
     Error { message: String },
 }
 
@@ -119,28 +148,49 @@ impl VerifierRegistry {
         }
         let verifier = self.for_tier(result.envelope.claims.trust_tier)?;
         verifier.verify_envelope(&result.envelope, policy)?;
-
-        let actual_digest = hex::encode(Sha3_256::digest(&result.artifact_bytes));
-        if actual_digest != result.envelope.claims.artifact_sha3_256 {
+        let actual = hex::encode(Sha3_256::digest(&result.artifact_bytes));
+        if actual != result.envelope.claims.artifact_sha3_256 {
             return Err(ClientError::ArtifactDigestMismatch {
                 expected: result.envelope.claims.artifact_sha3_256.clone(),
-                actual: actual_digest,
+                actual,
             });
         }
         Ok(())
     }
 }
 
-/// Abstract transport endpoint so tests can run in-memory and CLI can run over TCP.
 pub trait EnclaveEndpoint {
     fn fetch_attestation(&mut self) -> Result<AttestedSessionKeyBundle, ClientError>;
     fn submit_sealed_compile(
         &mut self,
         sealed: SealedPayload,
     ) -> Result<SealedPayload, ClientError>;
+
+    fn fetch_mint_params(&mut self) -> Result<MintParamsResponse, ClientError> {
+        Err(ClientError::Rpc(
+            "endpoint does not implement GetMintParams".into(),
+        ))
+    }
+
+    fn submit_sealed_redeem_permit(
+        &mut self,
+        _sealed: SealedPayload,
+    ) -> Result<SealedPayload, ClientError> {
+        Err(ClientError::Rpc(
+            "endpoint does not implement RedeemPermitSealed".into(),
+        ))
+    }
+
+    fn submit_sealed_paid_compile(
+        &mut self,
+        _sealed: SealedPayload,
+    ) -> Result<SealedPayload, ClientError> {
+        Err(ClientError::Rpc(
+            "endpoint does not implement CompilePaidSealed".into(),
+        ))
+    }
 }
 
-/// Plain TCP NDJSON endpoint client (intended over mTLS/TLS tunnel or localhost confidential proxy).
 pub struct TcpEnclaveEndpoint {
     addr: String,
 }
@@ -160,8 +210,10 @@ impl TcpEnclaveEndpoint {
         let mut reader = BufReader::new(stream);
         let mut resp_line = String::new();
         reader.read_line(&mut resp_line)?;
-        let resp: WireRpcResponse = serde_json::from_str(resp_line.trim())?;
-        Ok(resp)
+        if resp_line.trim().is_empty() {
+            return Err(ClientError::Rpc("enclave closed connection without response".into()));
+        }
+        Ok(serde_json::from_str(&resp_line)?)
     }
 }
 
@@ -188,9 +240,45 @@ impl EnclaveEndpoint for TcpEnclaveEndpoint {
             )),
         }
     }
+
+    fn fetch_mint_params(&mut self) -> Result<MintParamsResponse, ClientError> {
+        match self.call(&WireRpcRequest::GetMintParams)? {
+            WireRpcResponse::MintParams { params } => Ok(params),
+            WireRpcResponse::Error { message } => Err(ClientError::Rpc(message)),
+            _ => Err(ClientError::Rpc(
+                "unexpected response to GetMintParams".into(),
+            )),
+        }
+    }
+
+    fn submit_sealed_redeem_permit(
+        &mut self,
+        sealed: SealedPayload,
+    ) -> Result<SealedPayload, ClientError> {
+        match self.call(&WireRpcRequest::RedeemPermitSealed { sealed })? {
+            WireRpcResponse::RedeemPermitResult { sealed } => Ok(sealed),
+            WireRpcResponse::Error { message } => Err(ClientError::Rpc(message)),
+            _ => Err(ClientError::Rpc(
+                "unexpected response to RedeemPermitSealed".into(),
+            )),
+        }
+    }
+
+    fn submit_sealed_paid_compile(
+        &mut self,
+        sealed: SealedPayload,
+    ) -> Result<SealedPayload, ClientError> {
+        match self.call(&WireRpcRequest::CompilePaidSealed { sealed })? {
+            WireRpcResponse::PaidCompileResult { sealed } => Ok(sealed),
+            WireRpcResponse::Error { message } => Err(ClientError::Rpc(message)),
+            _ => Err(ClientError::Rpc(
+                "unexpected response to CompilePaidSealed".into(),
+            )),
+        }
+    }
 }
 
-/// Open-source client flow:
+/// Open-source client flow (unmetered/dev endpoint):
 /// 1. Fetch enclave attestation bundle.
 /// 2. Verify attestation BEFORE encrypting any source plaintext.
 /// 3. Encrypt [`AttestedCompileRequest`] using hybrid X25519 + X-Wing KEM.
@@ -211,6 +299,367 @@ pub fn compile_via_enclave<E: EnclaveEndpoint>(
     let result: AttestedCompileResult = reply_kp.open_response(&sealed_resp)?;
     verifiers.verify_result(&result, verification_policy)?;
     Ok(result)
+}
+
+// ============================================================================
+// Persistent Crash-Safe PQ Ecash Wallet & Paid Compile / Permit Mint Flow
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VoleActWalletEntry {
+    pub keyset: EcashKeysetInfo,
+    /// Serialized `act::Credential` (`CREDENTIAL_BYTES`, base64url).
+    pub credential_b64: String,
+    pub balance_units: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EcashWalletFile {
+    pub version: u32,
+    #[serde(default)]
+    pub vole_act_credentials: Vec<VoleActWalletEntry>,
+    #[serde(default)]
+    pub pomfrit_coins: Vec<PendingPomfritCoin>,
+}
+
+impl EcashWalletFile {
+    pub fn new() -> Self {
+        Self {
+            version: 1,
+            vole_act_credentials: Vec::new(),
+            pomfrit_coins: Vec::new(),
+        }
+    }
+
+    pub fn load_or_create(path: impl AsRef<Path>) -> Result<Self, ClientError> {
+        let p = path.as_ref();
+        if !p.exists() {
+            return Ok(Self::new());
+        }
+        let data = fs::read(p)?;
+        Ok(serde_json::from_slice(&data)?)
+    }
+
+    pub fn save_atomic(&self, path: impl AsRef<Path>) -> Result<(), ClientError> {
+        let p = path.as_ref();
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = p.with_extension("tmp");
+        let bytes = serde_json::to_vec_pretty(self)?;
+        fs::write(&tmp, bytes)?;
+        fs::rename(&tmp, p)?;
+        Ok(())
+    }
+
+    pub fn total_vole_act_balance(&self) -> u64 {
+        self.vole_act_credentials
+            .iter()
+            .fold(0u64, |acc, c| acc.saturating_add(c.balance_units))
+    }
+
+    pub fn total_pomfrit_balance(&self) -> u64 {
+        self.pomfrit_coins
+            .iter()
+            .fold(0u64, |acc, c| acc.saturating_add(c.denomination))
+    }
+}
+
+/// Mint a `VOLE-ACT` credential from an EVM permit (`ERC-3009` / `Permit2` / `EIP-2612`)
+/// over the attested encrypted TEE channel.
+pub fn mint_vole_act_with_permit<E: EnclaveEndpoint, F>(
+    endpoint: &mut E,
+    verifiers: &VerifierRegistry,
+    verification_policy: &VerificationPolicy,
+    wallet: &mut EcashWalletFile,
+    chain_id: u64,
+    payer_address: &str,
+    amount_base_units: u64,
+    valid_after: u64,
+    valid_before: u64,
+    sign_permit: F,
+) -> Result<RedeemPermitResponse, ClientError>
+where
+    F: FnOnce(&mut EvmPermitPayload) -> Result<(), ClientError>,
+{
+    let bundle = endpoint.fetch_attestation()?;
+    verifiers.verify_session_keys(&bundle, verification_policy)?;
+    let params = endpoint.fetch_mint_params()?;
+
+    let keyset = params
+        .keysets
+        .iter()
+        .find(|k| k.scheme == EcashSchemeId::VoleActV1)
+        .ok_or_else(|| ClientError::Wallet("mint does not advertise a VoleActV1 keyset".into()))?
+        .clone();
+    let ep = params
+        .settlement_endpoints
+        .iter()
+        .find(|e| e.chain_id == chain_id)
+        .ok_or_else(|| {
+            ClientError::Wallet(format!("mint does not support chain_id {chain_id}"))
+        })?
+        .clone();
+
+    let (pending, mint_request) = VoleActClient::begin_issue(&keyset)?;
+    let commitment = mint_request.commitment_digest();
+    let ctx_cred = keyset.ctx_cred()?;
+    let recipient = parse_address(&ep.recipient_address)?;
+    let mut salt = [0u8; 16];
+    rand::Rng::fill_bytes(&mut rand::rng(), &mut salt);
+    let nonce = derive_erc3009_mint_nonce(chain_id, &recipient, &commitment, &ctx_cred, &salt);
+
+    let mut permit = EvmPermitPayload::Erc3009 {
+        chain_id,
+        token_address: ep.token_address,
+        from: format_address(&parse_address(payer_address)?),
+        to: format_address(&recipient),
+        value: u128::from(amount_base_units),
+        valid_after,
+        valid_before,
+        nonce_hex: format_bytes32(&nonce),
+        client_salt_hex: format!("0x{}", hex::encode(salt)),
+        signature_kind: PayerSignatureKind::EoaSecp256k1,
+        signature_hex: String::new(),
+    };
+    sign_permit(&mut permit)?;
+
+    let redeem_req = RedeemPermitRequest {
+        permit,
+        mint_request,
+        now_unix_secs: Some(valid_after.saturating_add(1)),
+    };
+
+    let reply_kp = ClientResponseKeypair::generate();
+    let sealed_req = seal_to_enclave(&bundle, &redeem_req, &reply_kp)?;
+    let sealed_resp = endpoint.submit_sealed_redeem_permit(sealed_req)?;
+    let redeem_resp: RedeemPermitResponse = reply_kp.open_response(&sealed_resp)?;
+
+    let vk = keyset.decode_act_vk()?;
+    let cred = VoleActClient::finalize_issue(&pending, &keyset, &vk, &redeem_resp.mint_response)?;
+    let bal = cred.balance().unwrap_or(0);
+    wallet.vole_act_credentials.push(VoleActWalletEntry {
+        keyset,
+        credential_b64: URL_SAFE_NO_PAD.encode(cred.to_bytes()),
+        balance_units: bal,
+    });
+    Ok(redeem_resp)
+}
+
+/// Compile via the attested TEE paying seamlessly with the wallet's `VOLE-ACT` PQ ecash
+/// (automatically computes the quoted cost, attaches an unlinkable spend proof bound to
+/// `enclave_binding_digest || compile_req_digest`, verifies the attestation envelope, and
+/// updates the wallet with the unlinkable change refund).
+pub fn compile_paid_via_enclave<E: EnclaveEndpoint>(
+    endpoint: &mut E,
+    verifiers: &VerifierRegistry,
+    verification_policy: &VerificationPolicy,
+    wallet: &mut EcashWalletFile,
+    request: &AttestedCompileRequest,
+) -> Result<PaidCompileResult, ClientError> {
+    let bundle = endpoint.fetch_attestation()?;
+    verifiers.verify_session_keys(&bundle, verification_policy)?;
+    let params = endpoint.fetch_mint_params()?;
+    let quote = params.pricing.quote(request);
+
+    let idx = wallet
+        .vole_act_credentials
+        .iter()
+        .position(|c| c.balance_units >= quote)
+        .ok_or_else(|| {
+            ClientError::Wallet(format!(
+                "no VOLE-ACT credential has balance >= quoted cost {quote} {} units",
+                params.pricing.unit_asset
+            ))
+        })?;
+
+    // Atomically remove credential from wallet in memory before creating spend proof.
+    let entry = wallet.vole_act_credentials.remove(idx);
+    let cred_bytes = URL_SAFE_NO_PAD
+        .decode(&entry.credential_b64)
+        .map_err(|e| ClientError::Wallet(format!("bad credential base64: {e}")))?;
+    let cred = act::Credential::from_bytes(&cred_bytes).map_err(EcashError::from)?;
+    let vk = entry.keyset.decode_act_vk()?;
+
+    let req_digest = compute_compile_request_digest(request);
+    let challenge = compute_spend_challenge_digest(&bundle.key_binding_digest_hex(), &req_digest);
+
+    let (pending_spend, attachment) =
+        VoleActClient::begin_spend(&cred, &entry.keyset, &vk, quote, &challenge)?;
+
+    let paid_req = PaidCompileRequest {
+        compile: request.clone(),
+        payment: Some(attachment),
+    };
+
+    let reply_kp = ClientResponseKeypair::generate();
+    let sealed_req = seal_to_enclave(&bundle, &paid_req, &reply_kp)?;
+    let sealed_resp = endpoint.submit_sealed_paid_compile(sealed_req)?;
+
+    let paid_res: PaidCompileResult = reply_kp.open_response(&sealed_resp)?;
+    verifiers.verify_result(&paid_res.result, verification_policy)?;
+
+    if let Some(receipt) = &paid_res.payment_receipt {
+        let updated = VoleActClient::finalize_spend(&pending_spend, &entry.keyset, &vk, receipt)?;
+        let bal = updated.balance().unwrap_or(0);
+        wallet.vole_act_credentials.push(VoleActWalletEntry {
+            keyset: entry.keyset,
+            credential_b64: URL_SAFE_NO_PAD.encode(updated.to_bytes()),
+            balance_units: bal,
+        });
+    }
+
+    Ok(paid_res)
+}
+
+/// Mint fixed-denomination `PoMFRIT` bearer coins from a permit.
+pub fn mint_pomfrit_with_permit<E: EnclaveEndpoint, F>(
+    endpoint: &mut E,
+    verifiers: &VerifierRegistry,
+    verification_policy: &VerificationPolicy,
+    wallet: &mut EcashWalletFile,
+    chain_id: u64,
+    payer_address: &str,
+    denomination: u64,
+    count: usize,
+    valid_after: u64,
+    valid_before: u64,
+    sign_permit: F,
+) -> Result<RedeemPermitResponse, ClientError>
+where
+    F: FnOnce(&mut EvmPermitPayload) -> Result<(), ClientError>,
+{
+    let bundle = endpoint.fetch_attestation()?;
+    verifiers.verify_session_keys(&bundle, verification_policy)?;
+    let params = endpoint.fetch_mint_params()?;
+
+    let keyset = params
+        .keysets
+        .iter()
+        .find(|k| {
+            k.scheme == EcashSchemeId::VolePomfritV1 && k.fixed_denomination == Some(denomination)
+        })
+        .ok_or_else(|| {
+            ClientError::Wallet(format!(
+                "mint does not advertise PoMFRIT keyset for denomination {denomination}"
+            ))
+        })?
+        .clone();
+    let ep = params
+        .settlement_endpoints
+        .iter()
+        .find(|e| e.chain_id == chain_id)
+        .ok_or_else(|| {
+            ClientError::Wallet(format!("mint does not support chain_id {chain_id}"))
+        })?
+        .clone();
+
+    let vk = keyset.decode_pomfrit_vk()?;
+    let (states, mint_request) = PomfritClient::begin_issue_coins(&keyset, &vk, count)?;
+    let commitment = mint_request.commitment_digest();
+    let ctx_cred = keyset.ctx_cred()?;
+    let recipient = parse_address(&ep.recipient_address)?;
+    let mut salt = [0u8; 16];
+    rand::Rng::fill_bytes(&mut rand::rng(), &mut salt);
+    let nonce = derive_erc3009_mint_nonce(chain_id, &recipient, &commitment, &ctx_cred, &salt);
+
+    let total_units = denomination
+        .checked_mul(count as u64)
+        .ok_or_else(|| ClientError::Wallet("coin total overflow".into()))?;
+    let mut permit = EvmPermitPayload::Erc3009 {
+        chain_id,
+        token_address: ep.token_address,
+        from: format_address(&parse_address(payer_address)?),
+        to: format_address(&recipient),
+        value: u128::from(total_units),
+        valid_after,
+        valid_before,
+        nonce_hex: format_bytes32(&nonce),
+        client_salt_hex: format!("0x{}", hex::encode(salt)),
+        signature_kind: PayerSignatureKind::EoaSecp256k1,
+        signature_hex: String::new(),
+    };
+    sign_permit(&mut permit)?;
+
+    let redeem_req = RedeemPermitRequest {
+        permit,
+        mint_request,
+        now_unix_secs: Some(valid_after.saturating_add(1)),
+    };
+
+    let reply_kp = ClientResponseKeypair::generate();
+    let sealed_req = seal_to_enclave(&bundle, &redeem_req, &reply_kp)?;
+    let sealed_resp = endpoint.submit_sealed_redeem_permit(sealed_req)?;
+    let redeem_resp: RedeemPermitResponse = reply_kp.open_response(&sealed_resp)?;
+
+    let coins = PomfritClient::store_issued_coins(&keyset, states, &redeem_resp.mint_response)?;
+    wallet.pomfrit_coins.extend(coins);
+    Ok(redeem_resp)
+}
+
+/// Pay for a compile job using fixed-denomination `PoMFRIT` bearer coins (stateless; no change).
+pub fn compile_paid_with_pomfrit_via_enclave<E: EnclaveEndpoint>(
+    endpoint: &mut E,
+    verifiers: &VerifierRegistry,
+    verification_policy: &VerificationPolicy,
+    wallet: &mut EcashWalletFile,
+    request: &AttestedCompileRequest,
+) -> Result<PaidCompileResult, ClientError> {
+    let bundle = endpoint.fetch_attestation()?;
+    verifiers.verify_session_keys(&bundle, verification_policy)?;
+    let params = endpoint.fetch_mint_params()?;
+    let quote = params.pricing.quote(request);
+
+    let first_keyset_id = wallet
+        .pomfrit_coins
+        .first()
+        .map(|c| c.keyset_id.clone())
+        .ok_or_else(|| ClientError::Wallet("wallet holds no PoMFRIT coins".into()))?;
+    let keyset = params
+        .keysets
+        .iter()
+        .find(|k| k.keyset_id == first_keyset_id)
+        .ok_or_else(|| ClientError::Wallet("mint no longer advertises coin keyset".into()))?
+        .clone();
+    let vk = keyset.decode_pomfrit_vk()?;
+
+    let mut chosen = Vec::new();
+    let mut sum = 0u64;
+    let mut remaining = Vec::new();
+    for coin in wallet.pomfrit_coins.drain(..) {
+        if coin.keyset_id == keyset.keyset_id && sum < quote {
+            sum = sum.saturating_add(coin.denomination);
+            chosen.push(coin);
+        } else {
+            remaining.push(coin);
+        }
+    }
+    wallet.pomfrit_coins = remaining;
+    if sum < quote {
+        // Put coins back since we haven't finalized them to any challenge yet.
+        wallet.pomfrit_coins.extend(chosen);
+        return Err(ClientError::Wallet(format!(
+            "insufficient PoMFRIT coins: have {sum}, need {quote}"
+        )));
+    }
+
+    let req_digest = compute_compile_request_digest(request);
+    let challenge = compute_spend_challenge_digest(&bundle.key_binding_digest_hex(), &req_digest);
+    let attachment: EcashSpendAttachment =
+        PomfritClient::spend_coins(&keyset, &vk, chosen, &challenge)?;
+
+    let paid_req = PaidCompileRequest {
+        compile: request.clone(),
+        payment: Some(attachment),
+    };
+    let reply_kp = ClientResponseKeypair::generate();
+    let sealed_req = seal_to_enclave(&bundle, &paid_req, &reply_kp)?;
+    let sealed_resp = endpoint.submit_sealed_paid_compile(sealed_req)?;
+    let paid_res: PaidCompileResult = reply_kp.open_response(&sealed_resp)?;
+    verifiers.verify_result(&paid_res.result, verification_policy)?;
+    Ok(paid_res)
 }
 
 /// Helper for building and signing an ESM / `.wasm` module claim with Ed25519.

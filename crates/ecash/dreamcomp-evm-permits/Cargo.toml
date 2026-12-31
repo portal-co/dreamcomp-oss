@@ -1,0 +1,23 @@
+[package]
+name = "dreamcomp-evm-permits"
+version = "0.0.1"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Open-source Ethereum & Base permit/authorization builders and verifiers (ERC-3009, Permit2, EIP-2612, ERC-1271 PQ-ready) for DreamComp ecash minting"
+
+[features]
+default = ["secp256k1"]
+secp256k1 = ["dep:k256"]
+rpc = ["dep:alloy", "dep:tokio"]
+
+[dependencies]
+alloy = { version = "1.8", optional = true, features = ["contract", "network", "providers", "rpc-types", "signers", "signer-local", "sol-types", "transports", "transport-http"] }
+hex.workspace = true
+k256 = { version = "0.13", optional = true, features = ["ecdsa"] }
+serde = { workspace = true, features = ["derive", "alloc", "std"] }
+serde_json.workspace = true
+sha3.workspace = true
+thiserror.workspace = true
+tiny-keccak = { version = "2.0", features = ["keccak"] }
+tokio = { version = "1", optional = true, features = ["macros", "rt-multi-thread"] }

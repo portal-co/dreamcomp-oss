@@ -7,6 +7,8 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 base64 = { version = "0.22", default-features = false, features = ["alloc", "std"] }
+dreamcomp-ecash = { path = "../../ecash/dreamcomp-ecash" }
+dreamcomp-evm-permits = { path = "../../ecash/dreamcomp-evm-permits", default-features = false }
 ed25519-dalek.workspace = true
 hex.workspace = true
 rand = { workspace = true, features = ["std", "std_rng", "thread_rng"] }

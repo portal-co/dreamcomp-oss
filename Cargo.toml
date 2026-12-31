@@ -2,6 +2,8 @@
 members = [
     "crates/core/dreamcomp-attest-core",
     "crates/core/dreamcomp-crypto-transport",
+    "crates/ecash/dreamcomp-ecash",
+    "crates/ecash/dreamcomp-evm-permits",
     "crates/tee/dreamcomp-tee-gcp",
     "crates/tee/dreamcomp-tee-zk",
     "crates/client/dreamcomp-client",
@@ -17,6 +19,7 @@ publish = false
 
 [workspace.dependencies]
 portal-pc-asm-common = { version = "0.1.1", git = "https://github.com/portal-co/asm-common.git" }
+vole-mole = { git = "https://github.com/Moderation-of-unLinkable-Endorsements/vole-mole-rs.git", rev = "653e0e881c3cde4d06419a3c2ad4f5f8de7ebeda" }
 
 anyhow = "^1.0"
 base64 = { version = "0.22", default-features = false, features = ["alloc"] }

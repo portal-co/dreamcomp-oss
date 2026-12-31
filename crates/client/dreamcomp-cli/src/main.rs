@@ -6,23 +6,24 @@ use anyhow::{Context, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use clap::{Parser, Subcommand};
 use dreamcomp_attest_core::{
-    AccessControlPolicy, AttestationEnvelope, AttestedCompileRequest, CapabilitySpec, CompileTarget,
-    ModuleSignature, SignatureAlgorithm, TrustedSignerKey, TrustTier, VerificationPolicy,
-    hash_external_bytes,
+    AccessControlPolicy, AttestationEnvelope, AttestedCompileRequest, CapabilitySpec,
+    CompileTarget, ModuleSignature, SignatureAlgorithm, TrustTier, TrustedSignerKey,
+    VerificationPolicy, hash_external_bytes,
 };
 use dreamcomp_client::{
-    TcpEnclaveEndpoint, VerifierRegistry, compile_via_enclave, parse_target, sign_module_ed25519,
+    EcashWalletFile, TcpEnclaveEndpoint, VerifierRegistry, compile_paid_via_enclave,
+    compile_via_enclave, mint_vole_act_with_permit, parse_target, sign_module_ed25519,
     verify_detached_envelope,
 };
-use dreamcomp_tee_gcp::{
-    DevMockTeeVerifier, Ed25519OidcJwtVerifier, GcpConfidentialSpaceVerifier,
-};
+use dreamcomp_ecash::research;
+use dreamcomp_evm_permits::eoa;
+use dreamcomp_tee_gcp::{DevMockTeeVerifier, Ed25519OidcJwtVerifier, GcpConfidentialSpaceVerifier};
 use dreamcomp_tee_zk::{DeterministicCommitmentStubBackend, Tier2ZkVerifier};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 
 #[derive(Parser)]
 #[command(name = "dreamcomp")]
-#[command(about = "Open-source client CLI for jsaw-backed attested TEE compilation")]
+#[command(about = "Open-source client CLI for jsaw-backed attested TEE compilation & PQ ecash")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -68,6 +69,46 @@ enum Commands {
         file: PathBuf,
     },
 
+    /// Inspect or initialize a local post-quantum ecash wallet JSON.
+    Wallet {
+        #[arg(long, default_value = "dreamcomp-wallet.json")]
+        wallet: PathBuf,
+        #[arg(long)]
+        init: bool,
+    },
+
+    /// Print the open-source post-quantum ecash scheme research comparison table.
+    EcashSchemes,
+
+    /// Mint unlinkable PQ VOLE-ACT ecash from an Ethereum or Base USDC ERC-3009 permit.
+    Mint {
+        #[arg(long)]
+        enclave: String,
+        #[arg(long, default_value = "dreamcomp-wallet.json")]
+        wallet: PathBuf,
+        /// EVM chain ID (`8453` Base, `1` Ethereum, `84532` Base Sepolia, `11155111` Sepolia).
+        #[arg(long, default_value_t = 8453)]
+        chain_id: u64,
+        /// Amount in USDC micro-units (`1_000_000` = 1.00 USDC).
+        #[arg(long)]
+        amount_units: u64,
+        /// Hex-encoded 32-byte EVM EOA private key (for signing ERC-3009 TransferWithAuthorization).
+        #[arg(long)]
+        evm_secret_key_hex: String,
+        #[arg(long, default_value_t = 0)]
+        valid_after: u64,
+        #[arg(long, default_value_t = 4_000_000_000)]
+        valid_before: u64,
+        #[arg(long)]
+        gcp_issuer_vk_b64: Option<String>,
+        #[arg(long, default_value = "https://dreamcomp.attest/tee")]
+        gcp_audience: String,
+        #[arg(long = "image-digest")]
+        image_digests: Vec<String>,
+        #[arg(long)]
+        allow_dev_mock: bool,
+    },
+
     /// Encrypt and compile a module bundle via an attested enclave endpoint.
     Compile {
         #[arg(long)]
@@ -88,6 +129,9 @@ enum Commands {
         assumptions: Vec<String>,
         #[arg(long)]
         ffi: Option<PathBuf>,
+        /// Optional PQ ecash wallet file to pay metered compilation fees unlinkably.
+        #[arg(long)]
+        wallet: Option<PathBuf>,
         #[arg(long)]
         output: PathBuf,
         #[arg(long)]
@@ -134,7 +178,11 @@ fn main() -> anyhow::Result<()> {
             fs::write(&secret_out, format!("{sk_b64}\n"))?;
             let trusted = TrustedSignerKey::from_ed25519(key_id, &vk);
             fs::write(&trusted_out, serde_json::to_string_pretty(&trusted)?)?;
-            println!("wrote secret key to {} and trusted public key to {}", secret_out.display(), trusted_out.display());
+            println!(
+                "wrote secret key to {} and trusted public key to {}",
+                secret_out.display(),
+                trusted_out.display()
+            );
         }
         Commands::SignModule {
             key_id,
@@ -183,6 +231,77 @@ fn main() -> anyhow::Result<()> {
             let bytes = fs::read(&file)?;
             println!("{}", hash_external_bytes(&external_id, &bytes));
         }
+        Commands::Wallet { wallet, init } => {
+            let w = EcashWalletFile::load_or_create(&wallet)?;
+            if init || !wallet.exists() {
+                w.save_atomic(&wallet)?;
+            }
+            println!(
+                "wallet={} vole_act_credentials={} vole_act_balance_units={} pomfrit_coins={} pomfrit_balance_units={}",
+                wallet.display(),
+                w.vole_act_credentials.len(),
+                w.total_vole_act_balance(),
+                w.pomfrit_coins.len(),
+                w.total_pomfrit_balance()
+            );
+        }
+        Commands::EcashSchemes => {
+            println!("{}", serde_json::to_string_pretty(&research::catalog())?);
+        }
+        Commands::Mint {
+            enclave,
+            wallet,
+            chain_id,
+            amount_units,
+            evm_secret_key_hex,
+            valid_after,
+            valid_before,
+            gcp_issuer_vk_b64,
+            gcp_audience,
+            image_digests,
+            allow_dev_mock,
+        } => {
+            let clean = evm_secret_key_hex
+                .strip_prefix("0x")
+                .or_else(|| evm_secret_key_hex.strip_prefix("0X"))
+                .unwrap_or(&evm_secret_key_hex);
+            let sk_raw: [u8; 32] = hex::decode(clean)?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("evm secret key must be 32 bytes"))?;
+            let evm_sk = k256::ecdsa::SigningKey::from_bytes((&sk_raw).into())?;
+            let payer_addr = eoa::address_from_verifying_key(evm_sk.verifying_key());
+            let payer_hex = format!("0x{}", hex::encode(payer_addr));
+
+            let (registry, ver_policy) = build_verifiers(
+                gcp_issuer_vk_b64.as_deref(),
+                &gcp_audience,
+                &image_digests,
+                allow_dev_mock,
+            )?;
+            let mut endpoint = TcpEnclaveEndpoint::new(enclave);
+            let mut w = EcashWalletFile::load_or_create(&wallet)?;
+
+            let resp = mint_vole_act_with_permit(
+                &mut endpoint,
+                &registry,
+                &ver_policy,
+                &mut w,
+                chain_id,
+                &payer_hex,
+                amount_units,
+                valid_after,
+                valid_before,
+                |permit| Ok(eoa::sign_permit_eoa(&evm_sk, permit)?),
+            )?;
+            w.save_atomic(&wallet)?;
+            println!(
+                "minted chain={} tx={} settled_units={} wallet_balance_units={}",
+                resp.settlement.chain_id,
+                resp.settlement.tx_hash,
+                resp.settlement.settled_units,
+                w.total_vole_act_balance()
+            );
+        }
         Commands::Compile {
             enclave,
             entry,
@@ -192,6 +311,7 @@ fn main() -> anyhow::Result<()> {
             target,
             assumptions,
             ffi,
+            wallet,
             output,
             attestation_out,
             gcp_issuer_vk_b64,
@@ -201,8 +321,7 @@ fn main() -> anyhow::Result<()> {
         } => {
             let target_enum: CompileTarget = parse_target(&target)
                 .with_context(|| format!("unknown compile target {target:?}"))?;
-            let policy_val: AccessControlPolicy =
-                serde_json::from_slice(&fs::read(&policy)?)?;
+            let policy_val: AccessControlPolicy = serde_json::from_slice(&fs::read(&policy)?)?;
             let ffi_manifest: serde_json::Value = match ffi {
                 Some(p) => serde_json::from_slice(&fs::read(p)?)?,
                 None => serde_json::Value::Null,
@@ -251,10 +370,29 @@ fn main() -> anyhow::Result<()> {
                 allow_dev_mock,
             )?;
             let mut endpoint = TcpEnclaveEndpoint::new(enclave);
-            let res = compile_via_enclave(&mut endpoint, &registry, &ver_policy, &req)?;
+
+            let res = if let Some(wallet_path) = wallet {
+                let mut w = EcashWalletFile::load_or_create(&wallet_path)?;
+                let paid = compile_paid_via_enclave(&mut endpoint, &registry, &ver_policy, &mut w, &req)?;
+                w.save_atomic(&wallet_path)?;
+                if let Some(rcpt) = &paid.payment_receipt {
+                    eprintln!(
+                        "ecash paid charged_units={} refunded_units={} remaining_wallet_units={}",
+                        rcpt.charged_units,
+                        rcpt.refunded_units,
+                        w.total_vole_act_balance()
+                    );
+                }
+                paid.result
+            } else {
+                compile_via_enclave(&mut endpoint, &registry, &ver_policy, &req)?
+            };
 
             fs::write(&output, &res.artifact_bytes)?;
-            fs::write(&attestation_out, serde_json::to_string_pretty(&res.envelope)?)?;
+            fs::write(
+                &attestation_out,
+                serde_json::to_string_pretty(&res.envelope)?,
+            )?;
             println!(
                 "compiled target={} bytes={} folded_attestations={} exports={:?}",
                 res.target.as_str(),
@@ -298,49 +436,41 @@ fn build_verifiers(
     allow_dev_mock: bool,
 ) -> anyhow::Result<(VerifierRegistry, VerificationPolicy)> {
     let mut registry = VerifierRegistry::new();
-    if allow_dev_mock {
-        registry.register(DevMockTeeVerifier);
-    }
+    let mut min_tier = TrustTier::Tier1GcpConfidentialSpace;
+
     if let Some(vk_b64) = gcp_issuer_vk_b64 {
         let vk_bytes: [u8; 32] = URL_SAFE_NO_PAD
-            .decode(vk_b64.trim())?
+            .decode(vk_b64)?
             .try_into()
-            .map_err(|_| anyhow::anyhow!("GCP issuer VK must be 32 bytes"))?;
-        let vk = VerifyingKey::from_bytes(&vk_bytes)?;
-        let jwt_v = Ed25519OidcJwtVerifier {
-            issuer_vk: vk,
-            expected_audience: gcp_audience.to_owned(),
-            require_secboot: true,
-            require_dbg_disabled: true,
-        };
+            .map_err(|_| anyhow::anyhow!("--gcp-issuer-vk-b64 must be 32 bytes"))?;
+        let issuer_vk = VerifyingKey::from_bytes(&vk_bytes)?;
         registry.register(GcpConfidentialSpaceVerifier::new(
-            Box::new(jwt_v),
+            Box::new(Ed25519OidcJwtVerifier {
+                issuer_vk,
+                expected_audience: gcp_audience.to_owned(),
+                require_secboot: true,
+                require_dbg_disabled: true,
+            }),
             image_digests.iter().cloned(),
         ));
+    } else if !allow_dev_mock {
+        bail!("--gcp-issuer-vk-b64 is required unless --allow-dev-mock is passed");
     }
-    // Tier 2 stub verifier registration hook (zero trust in GCP when real backend wired).
-    let _ = std::marker::PhantomData::<Tier2ZkVerifier<DeterministicCommitmentStubBackend>>;
 
-    let min_trust_tier = if allow_dev_mock {
-        TrustTier::DevInsecureMock
-    } else {
-        TrustTier::Tier1GcpConfidentialSpace
+    if allow_dev_mock {
+        registry.register(DevMockTeeVerifier);
+        min_tier = TrustTier::DevInsecureMock;
+    }
+
+    registry.register(Tier2ZkVerifier {
+        backend: DeterministicCommitmentStubBackend::new([0u8; 32]),
+    });
+
+    let policy = VerificationPolicy {
+        min_trust_tier: min_tier,
+        allowed_compiler_measurements: BTreeSet::new(),
+        allowed_gcp_image_digests: image_digests.iter().cloned().collect(),
+        allowed_tier2_vk_hashes: BTreeSet::new(),
     };
-    let mut allowed_gcp_image_digests = BTreeSet::new();
-    for d in image_digests {
-        allowed_gcp_image_digests.insert(d.clone());
-    }
-    if !allow_dev_mock && gcp_issuer_vk_b64.is_none() {
-        bail!("must supply --gcp-issuer-vk-b64 (or --allow-dev-mock for insecure dev testing)");
-    }
-
-    Ok((
-        registry,
-        VerificationPolicy {
-            min_trust_tier,
-            allowed_compiler_measurements: BTreeSet::new(),
-            allowed_gcp_image_digests,
-            allowed_tier2_vk_hashes: BTreeSet::new(),
-        },
-    ))
+    Ok((registry, policy))
 }

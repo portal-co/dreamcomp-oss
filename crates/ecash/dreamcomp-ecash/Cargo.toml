@@ -1,0 +1,22 @@
+[package]
+name = "dreamcomp-ecash"
+version = "0.0.1"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Open-source post-quantum unlinkable ecash & anonymous credit tokens for DreamComp (VOLE-ACT, PoMFRIT, and research scheme benchmarks)"
+
+[dependencies]
+base64 = { version = "0.22", default-features = false, features = ["alloc", "std"] }
+hex.workspace = true
+rand = { workspace = true, features = ["std", "std_rng", "thread_rng"] }
+serde = { workspace = true, features = ["derive", "alloc", "std"] }
+serde_json.workspace = true
+sha3.workspace = true
+subtle = { version = "2.6", default-features = false, features = ["core_hint_black_box"] }
+thiserror.workspace = true
+vole-mole.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+rand = { workspace = true, features = ["std", "std_rng", "thread_rng"] }

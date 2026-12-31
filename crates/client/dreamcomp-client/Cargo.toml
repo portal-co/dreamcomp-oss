@@ -7,9 +7,11 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 anyhow.workspace = true
-base64.workspace = true
+base64 = { version = "0.22", default-features = false, features = ["alloc", "std"] }
 dreamcomp-attest-core = { path = "../../core/dreamcomp-attest-core" }
 dreamcomp-crypto-transport = { path = "../../core/dreamcomp-crypto-transport" }
+dreamcomp-ecash = { path = "../../ecash/dreamcomp-ecash" }
+dreamcomp-evm-permits = { path = "../../ecash/dreamcomp-evm-permits" }
 dreamcomp-tee-gcp = { path = "../../tee/dreamcomp-tee-gcp" }
 dreamcomp-tee-zk = { path = "../../tee/dreamcomp-tee-zk" }
 ed25519-dalek.workspace = true
