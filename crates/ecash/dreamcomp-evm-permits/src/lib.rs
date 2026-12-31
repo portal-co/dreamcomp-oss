@@ -82,10 +82,14 @@ pub fn keccak256(data: &[u8]) -> [u8; 32] {
 }
 
 pub fn parse_address(s: &str) -> Result<[u8; 20], PermitError> {
-    let clean = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    let clean = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
     let raw = hex::decode(clean).map_err(|e| PermitError::InvalidHex(e.to_string()))?;
-    raw.try_into()
-        .map_err(|v: Vec<u8>| PermitError::InvalidAddress(format!("expected 20 bytes, got {}", v.len())))
+    raw.try_into().map_err(|v: Vec<u8>| {
+        PermitError::InvalidAddress(format!("expected 20 bytes, got {}", v.len()))
+    })
 }
 
 pub fn format_address(addr: &[u8; 20]) -> String {
@@ -93,7 +97,10 @@ pub fn format_address(addr: &[u8; 20]) -> String {
 }
 
 pub fn parse_bytes32(s: &str) -> Result<[u8; 32], PermitError> {
-    let clean = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    let clean = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
     let raw = hex::decode(clean).map_err(|e| PermitError::InvalidHex(e.to_string()))?;
     let len = raw.len();
     raw.try_into().map_err(|_| PermitError::InvalidBytes32(len))
@@ -187,7 +194,10 @@ pub fn lookup_pinned_usdc(chain_id: u64) -> Result<EvmAssetDescriptor, PermitErr
         .ok_or(PermitError::UnsupportedChain(chain_id))
 }
 
-pub fn lookup_pinned_asset(chain_id: u64, token_address: &str) -> Result<EvmAssetDescriptor, PermitError> {
+pub fn lookup_pinned_asset(
+    chain_id: u64,
+    token_address: &str,
+) -> Result<EvmAssetDescriptor, PermitError> {
     let norm = format_address(&parse_address(token_address)?);
     pinned_usdc_registry()
         .into_iter()
@@ -219,7 +229,8 @@ pub fn eip712_domain_separator(
 
 /// Canonical Uniswap Permit2 EIP-712 domain separator `(name="Permit2", chainId, verifyingContract)` (no `version` field!).
 pub fn permit2_domain_separator(chain_id: u64, permit2_contract: &[u8; 20]) -> [u8; 32] {
-    let type_hash = keccak256(b"EIP712Domain(string name,uint256 chainId,address verifyingContract)");
+    let type_hash =
+        keccak256(b"EIP712Domain(string name,uint256 chainId,address verifyingContract)");
     let mut buf = Vec::with_capacity(32 * 4);
     buf.extend_from_slice(&type_hash);
     buf.extend_from_slice(&keccak256(b"Permit2"));
@@ -536,7 +547,8 @@ impl EvmPermitPayload {
                 ..
             } => {
                 let token = parse_address(token_address)?;
-                let domain = eip712_domain_separator(eip712_name, eip712_version, *chain_id, &token);
+                let domain =
+                    eip712_domain_separator(eip712_name, eip712_version, *chain_id, &token);
                 let type_hash = keccak256(
                     b"Permit(address owner,address spender,uint256 value,uint256 nonce,uint256 deadline)",
                 );
@@ -595,8 +607,8 @@ impl EvmPermitPayload {
                     .strip_prefix("0x")
                     .or_else(|| client_salt_hex.strip_prefix("0X"))
                     .unwrap_or(client_salt_hex);
-                let salt_raw = hex::decode(salt_clean)
-                    .map_err(|e| PermitError::InvalidHex(e.to_string()))?;
+                let salt_raw =
+                    hex::decode(salt_clean).map_err(|e| PermitError::InvalidHex(e.to_string()))?;
                 let salt: [u8; 16] = salt_raw
                     .try_into()
                     .map_err(|_| PermitError::CommitmentMismatch)?;
@@ -755,7 +767,10 @@ pub struct SettlementReceipt {
 
 /// Pluggable EVM permit verification & settlement backend.
 pub trait OnChainSettler: Send + Sync {
-    fn verify_and_settle(&self, permit: &EvmPermitPayload) -> Result<SettlementReceipt, PermitError>;
+    fn verify_and_settle(
+        &self,
+        permit: &EvmPermitPayload,
+    ) -> Result<SettlementReceipt, PermitError>;
 }
 
 /// Deterministic offline mock settler for CI and enclave unit tests.
@@ -791,7 +806,10 @@ impl MockEvmSettler {
 }
 
 impl OnChainSettler for MockEvmSettler {
-    fn verify_and_settle(&self, permit: &EvmPermitPayload) -> Result<SettlementReceipt, PermitError> {
+    fn verify_and_settle(
+        &self,
+        permit: &EvmPermitPayload,
+    ) -> Result<SettlementReceipt, PermitError> {
         let digest = permit.eip712_signing_digest()?;
         let sig_bytes = permit.signature_bytes()?;
         match permit.signature_kind() {
@@ -907,11 +925,10 @@ pub mod rpc_settler {
             }
 
             let wallet = EthereumWallet::from(self.relayer_signer.clone());
-            let provider = ProviderBuilder::new()
-                .wallet(wallet)
-                .connect_http(url.parse().map_err(|e| {
-                    PermitError::SettlementFailed(format!("invalid rpc url: {e}"))
-                })?);
+            let provider = ProviderBuilder::new().wallet(wallet).connect_http(
+                url.parse()
+                    .map_err(|e| PermitError::SettlementFailed(format!("invalid rpc url: {e}")))?,
+            );
 
             let tx_hash = match permit {
                 EvmPermitPayload::Erc3009 {

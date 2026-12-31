@@ -211,7 +211,9 @@ impl TcpEnclaveEndpoint {
         let mut resp_line = String::new();
         reader.read_line(&mut resp_line)?;
         if resp_line.trim().is_empty() {
-            return Err(ClientError::Rpc("enclave closed connection without response".into()));
+            return Err(ClientError::Rpc(
+                "enclave closed connection without response".into(),
+            ));
         }
         Ok(serde_json::from_str(&resp_line)?)
     }
@@ -398,9 +400,7 @@ where
         .settlement_endpoints
         .iter()
         .find(|e| e.chain_id == chain_id)
-        .ok_or_else(|| {
-            ClientError::Wallet(format!("mint does not support chain_id {chain_id}"))
-        })?
+        .ok_or_else(|| ClientError::Wallet(format!("mint does not support chain_id {chain_id}")))?
         .clone();
 
     let (pending, mint_request) = VoleActClient::begin_issue(&keyset)?;
@@ -551,9 +551,7 @@ where
         .settlement_endpoints
         .iter()
         .find(|e| e.chain_id == chain_id)
-        .ok_or_else(|| {
-            ClientError::Wallet(format!("mint does not support chain_id {chain_id}"))
-        })?
+        .ok_or_else(|| ClientError::Wallet(format!("mint does not support chain_id {chain_id}")))?
         .clone();
 
     let vk = keyset.decode_pomfrit_vk()?;

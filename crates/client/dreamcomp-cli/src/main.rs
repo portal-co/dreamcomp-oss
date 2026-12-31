@@ -373,7 +373,8 @@ fn main() -> anyhow::Result<()> {
 
             let res = if let Some(wallet_path) = wallet {
                 let mut w = EcashWalletFile::load_or_create(&wallet_path)?;
-                let paid = compile_paid_via_enclave(&mut endpoint, &registry, &ver_policy, &mut w, &req)?;
+                let paid =
+                    compile_paid_via_enclave(&mut endpoint, &registry, &ver_policy, &mut w, &req)?;
                 w.save_atomic(&wallet_path)?;
                 if let Some(rcpt) = &paid.payment_receipt {
                     eprintln!(

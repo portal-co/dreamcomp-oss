@@ -105,11 +105,7 @@ pub struct EcashKeysetInfo {
 }
 
 impl EcashKeysetInfo {
-    pub fn derive_keyset_id(
-        scheme: EcashSchemeId,
-        ctx_cred: &[u8; 32],
-        vk_bytes: &[u8],
-    ) -> String {
+    pub fn derive_keyset_id(scheme: EcashSchemeId, ctx_cred: &[u8; 32], vk_bytes: &[u8]) -> String {
         let mut h = Sha3_256::new();
         h.update(b"dreamcomp-keyset-v1\0");
         h.update(serde_json::to_vec(&scheme).unwrap_or_default());
@@ -483,11 +479,8 @@ impl VoleActMint {
             EcashSchemeId::VoleActV1,
         );
         let vk_bytes = sk.verify_key().as_bytes();
-        let keyset_id = EcashKeysetInfo::derive_keyset_id(
-            EcashSchemeId::VoleActV1,
-            &ctx_cred,
-            vk_bytes,
-        );
+        let keyset_id =
+            EcashKeysetInfo::derive_keyset_id(EcashSchemeId::VoleActV1, &ctx_cred, vk_bytes);
         let info = EcashKeysetInfo {
             keyset_id,
             scheme: EcashSchemeId::VoleActV1,
@@ -654,7 +647,9 @@ pub fn verify_vole_act_spend_only<S: NullifierStore + ?Sized>(
 pub struct VoleActClient;
 
 impl VoleActClient {
-    pub fn begin_issue(info: &EcashKeysetInfo) -> Result<(act::PendingCredential, EcashMintRequest), EcashError> {
+    pub fn begin_issue(
+        info: &EcashKeysetInfo,
+    ) -> Result<(act::PendingCredential, EcashMintRequest), EcashError> {
         if info.scheme != EcashSchemeId::VoleActV1 {
             return Err(EcashError::UnsupportedScheme(info.scheme));
         }
@@ -704,8 +699,13 @@ impl VoleActClient {
             return Err(EcashError::ZeroSpendRejected);
         }
         let ctx_cred = info.ctx_cred()?;
-        let (pending, req_bytes) =
-            credential.spend_request(vk, spend_units, &ctx_cred, challenge_digest, &mut OsCryptoRng)?;
+        let (pending, req_bytes) = credential.spend_request(
+            vk,
+            spend_units,
+            &ctx_cred,
+            challenge_digest,
+            &mut OsCryptoRng,
+        )?;
         Ok((
             pending,
             EcashSpendAttachment::VoleActV1 {
@@ -791,11 +791,8 @@ impl PomfritMint {
             EcashSchemeId::VolePomfritV1,
         );
         let vk_bytes = sk.verify_key().as_bytes();
-        let keyset_id = EcashKeysetInfo::derive_keyset_id(
-            EcashSchemeId::VolePomfritV1,
-            &ctx_cred,
-            vk_bytes,
-        );
+        let keyset_id =
+            EcashKeysetInfo::derive_keyset_id(EcashSchemeId::VolePomfritV1, &ctx_cred, vk_bytes);
         let info = EcashKeysetInfo {
             keyset_id,
             scheme: EcashSchemeId::VolePomfritV1,
@@ -975,8 +972,13 @@ impl PomfritClient {
         info: &EcashKeysetInfo,
         vk: &blind_sign::VerifyKey,
         count: usize,
-    ) -> Result<(Vec<(Vec<u8>, blind_sign::PendingBlindSignature)>, EcashMintRequest), EcashError>
-    {
+    ) -> Result<
+        (
+            Vec<(Vec<u8>, blind_sign::PendingBlindSignature)>,
+            EcashMintRequest,
+        ),
+        EcashError,
+    > {
         if info.scheme != EcashSchemeId::VolePomfritV1 {
             return Err(EcashError::UnsupportedScheme(info.scheme));
         }
@@ -1304,6 +1306,9 @@ mod tests {
     fn research_catalog_all_active_schemes_are_pq() {
         let cat = research::catalog();
         assert!(cat.iter().any(|s| s.id == "vole_act_v1" && s.quantum_safe));
-        assert!(cat.iter().any(|s| s.id == "vole_pomfrit_v1" && s.quantum_safe));
+        assert!(
+            cat.iter()
+                .any(|s| s.id == "vole_pomfrit_v1" && s.quantum_safe)
+        );
     }
 }
